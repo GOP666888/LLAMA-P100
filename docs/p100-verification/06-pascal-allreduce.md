@@ -32,6 +32,11 @@ Both exceed the 5% threshold. The win is consistent in every interleaved pair.
 
 ## Status and limits
 
-Not yet run locally: deterministic `llama-cli` output comparison, `llama-perplexity`, KLD, full `test-backend-ops`, `r=5`, long-context real prompts. Upstream qr0n reports perplexity 3.5372 before / 3.5330 after for 0003 and identical results with `GGML_CUDA_AR_BF16_THRESHOLD=0`; that is an external result, not a local one. Do not treat this as a final quality sign-off.
+Local numerical validation completed on 2026-12-07 against the previous commit `49a8bb8`, using old worktree `D:\llama\llama.cpp-gp100-old` and build `D:\llama\build-p100-gp100-old`.
+
+- `llama-perplexity`, same corpus `README.md`, `-c 512 -b 512 -ub 512 -t 4 -ngl 99 -sm tensor -fa on -ctk q8_0 -ctv q8_0`: old `PPL = 3.2111 +/- 0.24001`, new `PPL = 3.2289 +/- 0.24174`, delta `+0.0178`, far below either error bar.
+- `llama-cli`, prompt `The capital of France is`, `-s 42 --temp 0 -n 32`, same tensor/FA/KV flags: output text is identical between old and new. Prompt/generation rates differ only because of the AllReduce perf change.
+
+Still not run locally: KLD, full `test-backend-ops`, `r=5`, long-context real prompts. Upstream qr0n reports perplexity 3.5372 before / 3.5330 after for 0003 and identical results with `GGML_CUDA_AR_BF16_THRESHOLD=0`; that remains an external result, not needed for the local comparison above.
 
 No `GGML_CUDA_P2P`, no `GGML_CUDA_GRAPHS_PRE_VOLTA`, no `n_cpu_moe`, `n_draft`, `n_spec`, `n_max`, `p_min` or `n_cpu_draft` was used. No `git push`.
