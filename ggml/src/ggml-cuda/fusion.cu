@@ -162,10 +162,15 @@ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
     bool use_mul_mat_vec_q = ggml_cuda_should_use_mmvq(src0->type, cc, src1->ne[1]) && !bad_padding_clear &&
                              (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32;
 
+    // IQ2/IQ3 routed experts can fuse gate+up+GLU on Pascal with the row kernel.
+    const bool pascal_iq2_id = cc == GGML_CUDA_CC_PASCAL && tensor->op == GGML_OP_MUL_MAT_ID &&
+        (src0->type == GGML_TYPE_IQ2_XXS || src0->type == GGML_TYPE_IQ2_XS ||
+         src0->type == GGML_TYPE_IQ2_S  || src0->type == GGML_TYPE_IQ3_XXS);
+
     // fusion is not universally faster on Pascal
     if (cc == GGML_CUDA_CC_PASCAL && tensor->op == GGML_OP_MUL_MAT && ggml_cuda_gp100_mmvq_fusable_type(src0->type)) {
         // GP100 has its own fp16 kernel that computes gate, up and the GLU in one pass (mmvq-gp100.cu)
-    } else if (cc < GGML_CUDA_CC_VOLTA) {
+    } else if (cc < GGML_CUDA_CC_VOLTA && !pascal_iq2_id) {
         return false;
     }
     //we only support fusion for ncols_dst = 1
