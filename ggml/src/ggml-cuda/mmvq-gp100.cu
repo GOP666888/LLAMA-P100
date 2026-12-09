@@ -238,6 +238,98 @@ static __global__ void __launch_bounds__(128) gp100_mmvq_kq(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
 }
 
+// K=256 has one block per row, so the four 8-lane groups cannot split K.
+// Give each group a different row instead, so all lanes work.
+template <ggml_type type, int R>
+static __global__ void __launch_bounds__(128) gp100_mmvq_kq_k256(
+        const void * __restrict__ vW, const void * __restrict__, const half * __restrict__ y, const float2 * __restrict__ ys, const float * __restrict__ s16,
+        float * __restrict__ dst, const int nrows, const int nsb, const int stride_row) {
+#if __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+    GGML_UNUSED(s16);
+    GGML_UNUSED(nsb);
+    typedef typename gp100_kq<type>::block block;
+    static_assert(R % 4 == 0, "K=256 row kernel needs R divisible by 4");
+
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int rg   = lane / 8;
+    const int t    = lane % 8;
+    const int jj   = t / 2;
+    const int hf   = t % 2;
+
+    const int row0 = (blockIdx.x * 4 + warp) * R;
+
+    const bool     hi_sc = jj >= 2;
+    const uint32_t mA = hi_sc ? 0u : 0x3F3F3F3Fu;
+    const uint32_t mC = hi_sc ? 0x0F0F0F0Fu : 0u;
+    const uint32_t mS = hi_sc ? 0x30303030u : 0u;
+    const uint32_t mH = hf ? 0u : ~0u;
+    const int      bsel = 2 * (jj & 1);
+
+    const uint4 * yp = (const uint4 *) (y + 64 * jj + 16 * hf);
+    const uint4 yv[4] = {__ldg(yp), __ldg(yp + 1), __ldg(yp + 4), __ldg(yp + 5)};
+    const float4 sc4 = __ldg((const float4 *) (ys + 2 * jj));
+    const half2 * YL = (const half2 *) &yv[0];
+    const half2 * YH = (const half2 *) &yv[2];
+
+#pragma unroll
+    for (int pass = 0; pass < R / 4; ++pass) {
+        const int row = row0 + pass * 4 + rg;
+        if (row >= nrows) {
+            continue;
+        }
+        const uint4 * p = (const uint4 *) ((const block *) vW + (int64_t) row * stride_row);
+        const uint4 hd = __ldg(p);
+        const uint4 qh = gp100_kq<type>::has_qh ? __ldg(p + 1 + hf) : make_uint4(0, 0, 0, 0);
+        const uint4 qs = __ldg(p + gp100_kq<type>::qs_u4 + t);
+
+        half2 al = __float2half2_rn(0.0f);
+        half2 ah = al;
+        const uint32_t qsw[4] = {qs.x, qs.y, qs.z, qs.w};
+        const uint32_t qhw[4] = {qh.x, qh.y, qh.z, qh.w};
+#pragma unroll
+        for (int k = 0; k < 4; k++) {
+            const uint32_t w   = qsw[k];
+            const uint32_t q   = qhw[k] >> (2 * jj);
+            uint32_t vlo = w & 0x0F0F0F0Fu;
+            uint32_t vhi = (w >> 4) & 0x0F0F0F0Fu;
+            if constexpr (gp100_kq<type>::has_qh) {
+                vlo |= (q & 0x01010101u) << 4;
+                vhi |= (q & 0x02020202u) << 3;
+            }
+            const uint32_t l0 = __byte_perm(vlo, 0, 0x4140);
+            const uint32_t l1 = __byte_perm(vlo, 0, 0x4342);
+            const uint32_t h0 = __byte_perm(vhi, 0, 0x4140);
+            const uint32_t h1 = __byte_perm(vhi, 0, 0x4342);
+            al = __hfma2(*(const half2 *) &l0, YL[2*k + 0], al);
+            al = __hfma2(*(const half2 *) &l1, YL[2*k + 1], al);
+            ah = __hfma2(*(const half2 *) &h0, YH[2*k + 0], ah);
+            ah = __hfma2(*(const half2 *) &h1, YH[2*k + 1], ah);
+        }
+        const uint32_t A = hd.y;
+        const uint32_t B = hd.z;
+        const uint32_t C = hd.w;
+        const uint32_t scw = (A & mA) | ( C       & mC) | ((A >> 2) & mS);
+        const uint32_t mw  = ((B & mA) | ((C >> 4) & mC) | ((B >> 2) & mS)) & mH;
+        const float2   dm  = __half22float2(*(const half2 *) &hd.x);
+        const float    sl  = __half2float(__hadd(__low2half(al), __high2half(al)));
+        const float    sh  = __half2float(__hadd(__low2half(ah), __high2half(ah)));
+        float sum = dm.x * fmaf(gp100_byte_f(scw, bsel) * sc4.x, sl, gp100_byte_f(scw, bsel + 1) * sc4.z * sh)
+                  - dm.y * fmaf(gp100_byte_f(mw,  bsel),  sc4.y,     gp100_byte_f(mw,  bsel + 1) * sc4.w);
+
+        sum += __shfl_xor_sync(0xFFFFFFFF, sum, 1);
+        sum += __shfl_xor_sync(0xFFFFFFFF, sum, 2);
+        sum += __shfl_xor_sync(0xFFFFFFFF, sum, 4);
+        if (t == 0) {
+            dst[row] = sum;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(vW, y, ys, dst, nrows, stride_row);
+    NO_DEVICE_CODE;
+#endif // __CUDA_ARCH__ == GGML_CUDA_CC_PASCAL
+}
+
 // Q4_K/Q5_K with 2..8 columns (speculative-decoding verification, small batches). Same weight path as the
 // single-column kernel; each unpacked half2 of weights is FMA'd against every column, so the unpack cost -
 // the expensive part on GP100 - is paid once per weight, not once per column. Kept separate from gp100_mmvq_kq
@@ -1195,9 +1287,26 @@ static void gp100_dispatch_r(const ggml_type type, const void * W, const void * 
             gp100_launch<(gp100_mmvq_b32<T, R, GLU, 1>), R>(W, G, y, ys, s16, dst, nrows, nsb, stride_row, stream);    \
         }                                                                                                     \
     } while (0)
+    static const bool kq_k256_disabled = getenv("GP100_NO_KQ_K256") != nullptr;
     switch (type) {
-        case GGML_TYPE_Q4_K:   GP100_LAUNCH((gp100_mmvq_kq<GGML_TYPE_Q4_K, R, GLU>)); break;
-        case GGML_TYPE_Q5_K:   GP100_LAUNCH((gp100_mmvq_kq<GGML_TYPE_Q5_K, R, GLU>)); break;
+        case GGML_TYPE_Q4_K:
+            if constexpr (!GLU && (R % 4 == 0)) {
+                if (nsb == 1 && !kq_k256_disabled) {
+                    GP100_LAUNCH((gp100_mmvq_kq_k256<GGML_TYPE_Q4_K, R>));
+                    break;
+                }
+            }
+            GP100_LAUNCH((gp100_mmvq_kq<GGML_TYPE_Q4_K, R, GLU>));
+            break;
+        case GGML_TYPE_Q5_K:
+            if constexpr (!GLU && (R % 4 == 0)) {
+                if (nsb == 1 && !kq_k256_disabled) {
+                    GP100_LAUNCH((gp100_mmvq_kq_k256<GGML_TYPE_Q5_K, R>));
+                    break;
+                }
+            }
+            GP100_LAUNCH((gp100_mmvq_kq<GGML_TYPE_Q5_K, R, GLU>));
+            break;
         case GGML_TYPE_IQ4_XS: GP100_LAUNCH((gp100_mmvq_iq4_xs<R, GLU>));             break;
         case GGML_TYPE_Q8_0:
             if constexpr (R <= 4) {
