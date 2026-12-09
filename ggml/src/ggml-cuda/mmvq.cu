@@ -976,6 +976,65 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+// Small-K single-column kernel: eight threads own one output row, each covers
+// one 32-value group of a 256-value block. The split-K kernel leaves most
+// groups idle when the row has only one or two blocks.
+// Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst, nsamples_dst)
+template <ggml_type type>
+__launch_bounds__(64, 1)
+static __global__ void mul_mat_vec_q_row(
+        const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint3 channel_ratio, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst) {
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int bs = ggml_cuda_type_traits<type>::bs;
+    constexpr int c_rows_per_block = 64 / 8;
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const int lane = threadIdx.x % 8;
+    const int kqs  = 2 * lane;
+    const int row  = blockIdx.x * c_rows_per_block + threadIdx.x / 8;
+    const bool valid = row < (int) nrows_x;
+    const unsigned mask = __ballot_sync(0xFFFFFFFF, valid);
+    if (!valid) {
+        return;
+    }
+
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t channel_x   = ids ? ids[channel_dst] : fastdiv(channel_dst, channel_ratio);
+    const uint32_t channel_y   = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
+    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_y    = sample_dst;
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y * stride_sample_y + channel_y * stride_channel_y;
+    const int64_t kbx_offset = (int64_t) sample_x * stride_sample_x + (int64_t) channel_x * stride_channel_x
+                             + (int64_t) row * stride_row_x;
+
+    const int blocks_per_row_x = ncols_x / qk;
+    float sum = 0.0f;
+    for (int kbx = 0; kbx < blocks_per_row_x; ++kbx) {
+        const int kby = kbx * (qk / QK8_1);
+        const void * w = (const char *) vx + (size_t) (kbx_offset + kbx) * bs;
+        sum += vec_dot_q_cuda(w, y + kby, 0, kqs);
+    }
+
+    sum += __shfl_xor_sync(mask, sum, 1);
+    sum += __shfl_xor_sync(mask, sum, 2);
+    sum += __shfl_xor_sync(mask, sum, 4);
+    if (lane == 0) {
+        dst[(size_t) sample_dst * stride_sample_dst + (size_t) channel_dst * stride_channel_dst
+            + (size_t) row] = sum;
+    }
+}
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
@@ -1315,6 +1374,24 @@ static void mul_mat_vec_q_switch_ncols_dst(
         case 1: {
             // static, else MSVC lambda capture breaks the constexpr uses below
             static constexpr int c_ncols_dst = 1;
+
+            constexpr bool c_row_type =
+                type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
+                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
+            if constexpr (c_row_type) {
+                const bool fusion_active = fusion.gate != nullptr || fusion.x_bias != nullptr ||
+                    fusion.gate_bias != nullptr || fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                if (has_ids && !fusion_active && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA && blocks_per_row_x <= 8) {
+                    const dim3 block(64);
+                    const dim3 grid((nrows_x + 7) / 8, nchannels_dst, nsamples_dst);
+                    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_row<type>, launch_params,
+                        vx, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd,
+                        stride_row_x, channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                        sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
+                    return;
+                }
+            }
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
