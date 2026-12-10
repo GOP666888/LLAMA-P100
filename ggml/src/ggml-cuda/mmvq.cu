@@ -1,9 +1,11 @@
 #include "mmvq.cuh"
+#include "mmvq-gp100.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
@@ -975,6 +977,87 @@ static __global__ void mul_mat_vec_q(
     }
 }
 
+// Small-K single-column kernel: eight threads own one output row, each covers
+// one 32-value group of a 256-value block. The split-K kernel leaves most
+// groups idle when the row has only one or two blocks.
+// Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst, nsamples_dst)
+template <ggml_type type, bool FUSED>
+__launch_bounds__(64, 1)
+static __global__ void mul_mat_vec_q_row(
+        const void * vx_ptr, const void * vgate_ptr, const void * vy_ptr, const int32_t * ids_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x, const uint3 nchannels_y,
+        const uint32_t stride_row_x, const uint32_t stride_channel_x,
+        const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
+        const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
+        const int glu_op, const float glu_limit) {
+    const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
+    const void    * GGML_CUDA_RESTRICT vg  = vgate_ptr;
+    const void    * GGML_CUDA_RESTRICT vy  = vy_ptr;
+    const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
+    float         * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    constexpr int qk = ggml_cuda_type_traits<type>::qk;
+    constexpr int bs = ggml_cuda_type_traits<type>::bs;
+    constexpr int c_rows_per_block = 64 / 8;
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const int lane = threadIdx.x % 8;
+    const int kqs  = 2 * lane;
+    const int row  = blockIdx.x * c_rows_per_block + threadIdx.x / 8;
+    const bool valid = row < (int) nrows_x;
+    const unsigned mask = __ballot_sync(0xFFFFFFFF, valid);
+    if (!valid) {
+        return;
+    }
+
+    const uint32_t channel_dst = blockIdx.y;
+    const uint32_t sample_dst  = blockIdx.z;
+    const uint32_t channel_x   = ids ? ids[channel_dst] : channel_dst;
+    const uint32_t channel_y   = ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
+    const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
+    const uint32_t sample_y    = sample_dst;
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y * stride_sample_y + channel_y * stride_channel_y;
+    const int64_t kbx_offset = (int64_t) sample_x * stride_sample_x + (int64_t) channel_x * stride_channel_x
+                             + (int64_t) row * stride_row_x;
+
+    const int blocks_per_row_x = ncols_x / qk;
+    float sum  = 0.0f;
+    float sumg = 0.0f;
+    for (int kbx = 0; kbx < blocks_per_row_x; ++kbx) {
+        const int kby = kbx * (qk / QK8_1);
+        const void * w = (const char *) vx + (size_t) (kbx_offset + kbx) * bs;
+        sum += vec_dot_q_cuda(w, y + kby, 0, kqs);
+        if constexpr (FUSED) {
+            const void * wg = (const char *) vg + (size_t) (kbx_offset + kbx) * bs;
+            sumg += vec_dot_q_cuda(wg, y + kby, 0, kqs);
+        }
+    }
+
+    sum += __shfl_xor_sync(mask, sum, 1);
+    sum += __shfl_xor_sync(mask, sum, 2);
+    sum += __shfl_xor_sync(mask, sum, 4);
+    if constexpr (FUSED) {
+        sumg += __shfl_xor_sync(mask, sumg, 1);
+        sumg += __shfl_xor_sync(mask, sumg, 2);
+        sumg += __shfl_xor_sync(mask, sumg, 4);
+    }
+    if (lane == 0) {
+        float v = sum;
+        if constexpr (FUSED) {
+            switch (glu_op) {
+                case GGML_GLU_OP_SWIGLU:       v *= ggml_cuda_op_silu_single(sumg); break;
+                case GGML_GLU_OP_GEGLU:        v *= ggml_cuda_op_gelu_single(sumg); break;
+                case GGML_GLU_OP_SWIGLU_OAI:   v = ggml_cuda_op_swiglu_oai_single(sumg, v); break;
+                case GGML_GLU_OP_SWIGLU_CLAMP: v = ggml_cuda_op_swiglu_clamp_single(sumg, v, glu_limit); break;
+                default:                       v *= sumg; break;
+            }
+        }
+        dst[(size_t) sample_dst * stride_sample_dst + (size_t) channel_dst * stride_channel_dst
+            + (size_t) row] = v;
+    }
+}
+
 // Dedicated MoE multi-token kernel.
 // Grid: (ceil(nrows_x / c_rows_per_block), nchannels_dst)
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
@@ -1315,6 +1398,41 @@ static void mul_mat_vec_q_switch_ncols_dst(
             // static, else MSVC lambda capture breaks the constexpr uses below
             static constexpr int c_ncols_dst = 1;
 
+            constexpr bool c_row_type =
+                type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S ||
+                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S;
+            if constexpr (c_row_type) {
+                const bool fusion_active = fusion.gate != nullptr || fusion.x_bias != nullptr ||
+                    fusion.gate_bias != nullptr || fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+                const bool pascal_id = has_ids && GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_VOLTA && blocks_per_row_x <= 8;
+                const bool fusion_row = pascal_id && fusion.gate != nullptr && fusion.shared_up == nullptr &&
+                    fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                    fusion.x_scale == nullptr && fusion.gate_scale == nullptr;
+                static const bool no_glu = getenv("GGML_CUDA_NO_IQ2_GLU") != nullptr;
+                if (fusion_row && !no_glu) {
+                    const dim3 block(64);
+                    const dim3 grid((nrows_x + 7) / 8, nchannels_dst, nsamples_dst);
+                    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_row<type, true>, launch_params,
+                        vx, fusion.gate, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd,
+                        stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst,
+                        sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                        (int) fusion.glu_op, fusion.glu_limit);
+                    return;
+                }
+                if (pascal_id && !fusion_active) {
+                    const dim3 block(64);
+                    const dim3 grid((nrows_x + 7) / 8, nchannels_dst, nsamples_dst);
+                    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, block, 0, stream);
+                    ggml_cuda_kernel_launch(mul_mat_vec_q_row<type, false>, launch_params,
+                        vx, nullptr, vy, ids, dst, ncols_x, nrows_x, nchannels_y_fd,
+                        stride_row_x, stride_channel_x, stride_channel_y, stride_channel_dst,
+                        sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                        0, 0.0f);
+                    return;
+                }
+            }
+
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
             const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
                 constexpr bool c_small_k = decltype(small_k_tag)::value;
@@ -1554,6 +1672,29 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// q8_1 activation cache: gate and up read the same src1, so the second
+// quantization is redundant. Consumers are adjacent in the graph, so one
+// entry is enough.
+struct mmvq_q8_cache {
+    char *                buf   = nullptr;
+    const ggml_tensor *   src1  = nullptr;
+    const void *          data  = nullptr;
+    int64_t               K     = 0;
+    int64_t               ncols = 0;
+    uint64_t              epoch = 0;
+};
+static constexpr int64_t MMVQ_Q8_MAX = 8 * 17408;
+static constexpr size_t  MMVQ_Q8_BYTES = ((size_t)(MMVQ_Q8_MAX / QK8_1) + 8) * sizeof(block_q8_1) + 256;
+
+static mmvq_q8_cache & mmvq_q8(ggml_backend_cuda_context & ctx) {
+    static mmvq_q8_cache caches[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS];
+    mmvq_q8_cache & c = caches[ctx.device][ctx.curr_stream_no];
+    if (c.buf == nullptr) {
+        CUDA_CHECK(cudaMalloc(&c.buf, MMVQ_Q8_BYTES));
+    }
+    return c;
+}
+
 void ggml_cuda_mul_mat_vec_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
@@ -1578,6 +1719,11 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
+
+    if (ggml_cuda_gp100_mmvq_supported(ggml_cuda_info().devices[ctx.device].cc, src0, src1, ids, dst, fusion)) {
+        ggml_cuda_gp100_mmvq(ctx, src0, src1, dst, fusion);
+        return;
+    }
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
 
@@ -1650,12 +1796,23 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
+    const int64_t nbytes_q8 = ne13*ne12 * ne11*ne10_padded * (int64_t) sizeof(block_q8_1) / QK8_1;
+    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), nbytes_q8);
+    static const bool q8_cache_off = getenv("GGML_CUDA_NO_Q8_CACHE") != nullptr;
+    void * q8_ptr = src1_q8_1.get();
+    bool q8_hit = false;
+    if (!q8_cache_off && nbytes_q8 <= (int64_t) MMVQ_Q8_BYTES) {
+        mmvq_q8_cache & c = mmvq_q8(ctx);
+        q8_hit = c.src1 == src1 && c.data == src1->data && c.K == ne10 &&
+                 c.ncols == src1->ne[1] && c.epoch == ctx.graph_epoch;
+        c.src1 = src1; c.data = src1->data; c.K = ne10; c.ncols = src1->ne[1]; c.epoch = ctx.graph_epoch;
+        q8_ptr = c.buf;
+    }
+    if (!q8_hit) {
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;
         const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, q8_ptr, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1681,7 +1838,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, q8_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
