@@ -23,6 +23,8 @@ The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal 
 
 The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
 
+> This P100 fork adds Pascal sm_60 kernels (GP100 fp16 MMVQ, Q4_K MMVQ port, internal AllReduce, VMAD emulated DP4A, IQ2 row GEMV). Local single-P100 A/B tests measured about +6% to +14% decode gain per patch (MMVQ +14%, AllReduce +9%, VMAD +6%, IQ2 row +11%); MTP experiments reached about +46% but are not enabled and have unresolved output-parity risk.
+
 ## Quick start
 
 A few options to get `llama.cpp` installed on your machine:
