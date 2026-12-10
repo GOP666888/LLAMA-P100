@@ -1022,6 +1022,8 @@ static __global__ void mul_mat_vec_q_row(
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = dst_ptr;
 
+    mmvq_stage_grid<type>(threadIdx.x, blockDim.x);
+
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     constexpr int bs = ggml_cuda_type_traits<type>::bs;
     constexpr int c_rows_per_block = 64 / 8;
