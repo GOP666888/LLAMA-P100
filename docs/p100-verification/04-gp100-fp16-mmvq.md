@@ -34,6 +34,23 @@ GP100 = 43.999885 t/s
 
 This is a verified decode improvement, not a claim of 100%+ and not above the 20% threshold. It is `+14.34%` and does not cover the IQ2 family. P100 has no Tensor Core, `mma`, `__dp4a`, `cp.async`, VMM, BF16, FP8, FP4; full-rate `half2` is the usable unit. `ncu` does not support `sm_60`; `nvprof` works only after adding the CUPTI DLL directory to PATH.
 
-Not yet run locally: `llama-perplexity`, KLD, deterministic `llama-cli` output comparison, full `test-backend-ops`, `r=5`, `pp2048`, `tg256`, interleaved long-prompt tests. The upstream author reports lower KLD, but that is not a local result. Do not claim numerical parity from the 21 filtered cases alone.
+Not yet run locally for this specific patch set: `llama-perplexity`, KLD, deterministic `llama-cli` output comparison, full `test-backend-ops`, `r=5`, `pp2048`, `tg256`, interleaved long-prompt tests. The upstream author reports lower KLD, but that is not a local result. Do not claim numerical parity from the 21 filtered cases alone.
+
+## Relevance to MTP (investigated 2026-12-07)
+
+Local Qwen4 MTP head (`blk.40.nextn.*`) is `Q4_K` + `F32`, and the model has `nextn_predict_layers=1`. The `0007` fp16 path includes 2-8 column kernels for `Q4_K/Q5_K/IQ4_XS`, which are exactly the shape used by speculative verification.
+
+External reports: qr0n measured `0007` MTP `26.15 -> 40.91 tok/s` (+56%) on Qwen3.8-27B, with a 5-token verify batch going from about `88 ms` to `60 ms`. Kmic's local P100 log shows why: `mul_mat_vec_q<ncols=5>` is `52%` of MTP GPU time and re-reads/re-unpacks each weight block five times; verify is also `24%` GPU idle with `14.5%` of wall in host accept/reject.
+
+Local deterministic multi-column benchmark: `llama-bench -p 512 -n 0 -b 7 -ub 7`, same Qwen4 model, single P100, `-sm layer -fa off -ctk f16 -ctv f16`, interleaved `r=1 x3`:
+
+```text
+stock b13017 (no 0007) : 116.794 t/s
+with 0007              : 133.567 t/s
++14.361%
+```
+
+This is not a full MTP end-to-end measurement; it only proves that the 7-column kernel path benefits. Full MTP requires CLI flags (`n_draft`, `n_spec`, `n_max`, `p_min`) that the current project constraints exclude, and expert `MUL_MAT_ID` weights with `ids` still do not use the GP100 path. No MTP flag was enabled locally.
+
 
 Build output: `D:\llama\build-p100-gp100-mmvq`. Worktree: `D:\llama\llama.cpp-gp100-base`. No commit to upstream, no `git push`.

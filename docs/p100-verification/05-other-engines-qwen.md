@@ -58,3 +58,19 @@ Local Kmic measurements are more relevant than the modern-GPU claims:
 The modern Strata/Basalt MTP wins happen because their verify batch is cheap on much newer hardware and because the drafter is matched to the quantized model. On P100, IQ2-family weights have no efficient multi-column MMVQ, so a draft batch re-reads weights and destroys the win. The local Qwen4 GGUF contains `nextn_predict_layers=1`, so an MTP head exists, but the project constraints forbid `n_draft`, `n_spec`, `n_max` and `p_min`, and even if enabled there is no evidence it would pay on this GPU.
 
 MTP would only become useful on P100 after a batched-decode kernel that reads and unpacks each weight block once for 2-8 columns, which is the same missing primitive that blocks IQ2 single-column optimization.
+
+## P100 measurements for Strata and Basalt
+
+Strata does have P100/sm_60 measurements; Basalt is Blackwell-only (`sm_120`) and has no P100 result.
+
+Strata P100 facts from upstream docs/issues (external, not local):
+
+- `STRATA_EXPERIMENTAL_SM60=1` with `-DCMAKE_CUDA_ARCHITECTURES=60`, CUDA 12 engine. `docs/OLDER_GPUS.md` and `docs/NVIDIA_V100.md` cover Pascal switches; `STRATA_SM60_PERF=0` turns the default sm_60 decode switch set off.
+- Issue #1069: Qwen3.8-Flash-Next Q2_0 low-RAM (`--mmap-experts`, 40K context, 256 greedy tokens, 3 runs) measured `30.5 tok/s` on one Tesla P100 alone and `35.8-38.4 tok/s` with an RTX 2070 SUPER as helper expert cache.
+- `docs/DETAILS.md`: engine 0.1.45.3, IQ3_XXS, 8 interleaved pairs, P100 bitwise decode set `36.56 -> 41.76 tok/s (+14.2%)`; with switches off the result was `0.991` of baseline. P100 512-token prompt time with `STRATA_PREFILL_CPU_SHARE` on was `4805 -> 3126 ms` (IQ3_XXS), with 1K tokens `6821 -> 5085 ms`; 2K/4K/16K unchanged.
+- `STRATA_STAGE_PIN=1`: P100 with RAM capped at 24 GB `13.9 -> 15.0 tok/s (+8%, 6/6)`.
+- Community benchmarks exist for 4x and 5x Tesla P100, and a 3-P100 layer-split report for 0.2.10 with MTP/DFlash2. These are multi-GPU or different-model results and are not transferable to the local single-P100 Qwen4 IQ2_XXS setup.
+
+Basalt (`jesdga95/basalt`) is an MIT fork of Strata for NVIDIA Blackwell `sm_120`, with self-contained packs, NVFP4, resident experts, expert profiles and DFlash2/MTP. Its AGENTS.md says one Blackwell GPU, optionally more; its model packs target Blackwell. No P100/sm_60 support or P100 benchmark was found.
+
+Interpretation: Strata's P100 gains come from a different engine and system-level design (expert cache, low-RAM mode, bitwise decode switch set, CPU-share prefill, Pascal VMAD fix), not from a single GGUF kernel patch. Its ~30-42 tok/s P100 numbers are on different models/quants; they do not prove that replacing the current local llama.cpp path would yield the same speed on Qwen4-35B-A3B-UD-IQ2_XXS. No download or engine swap was performed locally.
